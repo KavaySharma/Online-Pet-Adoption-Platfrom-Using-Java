@@ -1,0 +1,684 @@
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Scanner;
+
+/**
+ * PetConnect backend using plain JDBC (MySQL) with a console menu.
+ *
+ * Compile:  javac PetAdoptionBackend.java
+ * Run:      java -cp .:mysql-connector-j-8.x.jar PetAdoptionBackend      (Windows: use ; instead of :)
+ *
+ * Optional environment variables: DB_URL, DB_USER, DB_PASSWORD
+ */
+public class PetAdoptionBackend {
+
+    // ------------------------------------------------------------------
+    //  Database connection settings
+    // ------------------------------------------------------------------
+    static final String DB_URL = env("DB_URL",
+            "jdbc:mysql://localhost:3306/pet_adoption?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Kolkata");
+    static final String DB_USER = env("DB_USER", "root");
+    static final String DB_PASSWORD = env("DB_PASSWORD", "root");
+
+    static String env(String key, String fallback) {
+        String v = System.getenv(key);
+        return (v == null || v.isBlank()) ? fallback : v;
+    }
+
+    static final Scanner in = new Scanner(System.in);
+
+    /** The logged-in user. role is ADMIN, SHELTER or ADOPTER. */
+    record User(int id, String name, String email, String role) {}
+
+    // ------------------------------------------------------------------
+    //  Small JDBC helpers
+    // ------------------------------------------------------------------
+    static class Db {
+
+        static Connection connect() throws SQLException {
+            return DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+        }
+
+        static void bind(PreparedStatement ps, Object... args) throws SQLException {
+            for (int i = 0; i < args.length; i++) {
+                ps.setObject(i + 1, args[i]);
+            }
+        }
+
+        /** INSERT / UPDATE / DELETE. Returns the number of rows changed. */
+        static int update(String sql, Object... args) throws SQLException {
+            try (Connection con = connect(); PreparedStatement ps = con.prepareStatement(sql)) {
+                bind(ps, args);
+                return ps.executeUpdate();
+            }
+        }
+
+        /** INSERT and return the new AUTO_INCREMENT id. */
+        static int insert(String sql, Object... args) throws SQLException {
+            try (Connection con = connect();
+                 PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS)) {
+                bind(ps, args);
+                ps.executeUpdate();
+                try (ResultSet keys = ps.getGeneratedKeys()) {
+                    keys.next();
+                    return keys.getInt(1);
+                }
+            }
+        }
+
+        /** First column of the first row as a String, or null if there is no row. */
+        static String scalar(String sql, Object... args) throws SQLException {
+            try (Connection con = connect(); PreparedStatement ps = con.prepareStatement(sql)) {
+                bind(ps, args);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? rs.getString(1) : null;
+                }
+            }
+        }
+
+        /** Runs a SELECT and prints the result as a simple table. */
+        static void print(String sql, Object... args) throws SQLException {
+            try (Connection con = connect(); PreparedStatement ps = con.prepareStatement(sql)) {
+                bind(ps, args);
+                try (ResultSet rs = ps.executeQuery()) {
+                    ResultSetMetaData md = rs.getMetaData();
+                    int cols = md.getColumnCount();
+                    StringBuilder header = new StringBuilder();
+                    for (int i = 1; i <= cols; i++) {
+                        header.append(md.getColumnLabel(i)).append(i < cols ? " | " : "");
+                    }
+                    System.out.println(header);
+                    System.out.println("-".repeat(Math.max(header.length(), 10)));
+                    int rows = 0;
+                    while (rs.next()) {
+                        StringBuilder line = new StringBuilder();
+                        for (int i = 1; i <= cols; i++) {
+                            String v = rs.getString(i);
+                            line.append(v == null ? "-" : v).append(i < cols ? " | " : "");
+                        }
+                        System.out.println(line);
+                        rows++;
+                    }
+                    if (rows == 0) {
+                        System.out.println("(no rows)");
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  USERS: register, login
+    // ------------------------------------------------------------------
+    static class UserDao {
+
+        static String hash(String password) {
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                StringBuilder sb = new StringBuilder();
+                for (byte b : md.digest(password.getBytes(StandardCharsets.UTF_8))) {
+                    sb.append(String.format("%02x", b));
+                }
+                return sb.toString();
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        }
+
+        /** Creates an ADOPTER or SHELTER account. Returns the user, or null if the email is taken. */
+        static User register(String name, String email, String phone, String password, String role)
+                throws SQLException {
+            try {
+                int id = Db.insert(
+                        "INSERT INTO users (name, email, password, role, phone) VALUES (?, ?, ?, ?, ?)",
+                        name, email.toLowerCase(), hash(password), role, phone.isBlank() ? null : phone);
+                return new User(id, name, email.toLowerCase(), role);
+            } catch (SQLException e) {
+                if (e.getErrorCode() == 1062) { // duplicate email
+                    return null;
+                }
+                throw e;
+            }
+        }
+
+        /** Returns the user, or null when email/password are wrong or the account is inactive. */
+        static User login(String email, String password) throws SQLException {
+            String sql = "SELECT id, name, email, password, role, status FROM users WHERE email = ?";
+            try (Connection con = Db.connect(); PreparedStatement ps = con.prepareStatement(sql)) {
+                ps.setString(1, email.toLowerCase());
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return null;
+                    }
+                    int id = rs.getInt("id");
+                    String stored = rs.getString("password");
+                    boolean ok = stored.equals(hash(password));
+                    if (!ok && stored.equals(password)) {
+                        // sample data has plain-text passwords ("changeme"): accept once, then store a hash
+                        ok = true;
+                        Db.update("UPDATE users SET password = ? WHERE id = ?", hash(password), id);
+                    }
+                    if (!ok) {
+                        return null;
+                    }
+                    if (!"ACTIVE".equals(rs.getString("status"))) {
+                        System.out.println("This account has been deactivated.");
+                        return null;
+                    }
+                    return new User(id, rs.getString("name"), rs.getString("email"), rs.getString("role"));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  PETS
+    // ------------------------------------------------------------------
+    static class PetDao {
+
+        static final String LIST_COLUMNS =
+                "SELECT p.id, p.name, p.type, p.breed, p.age, p.location, p.description, "
+                        + "u.name AS shelter, p.adoption_status, p.approval_status "
+                        + "FROM pets p JOIN users u ON u.id = p.shelter_id";
+
+        /** Public search: approved + available pets only. Blank filters are ignored. */
+        static void search(String keyword, String type, String location, String sort) throws SQLException {
+            StringBuilder sql = new StringBuilder(LIST_COLUMNS)
+                    .append(" WHERE p.approval_status = 'APPROVED' AND p.adoption_status = 'AVAILABLE'");
+            List<Object> args = new ArrayList<>();
+            if (!keyword.isBlank()) {
+                sql.append(" AND CONCAT_WS(' ', p.name, p.type, p.breed, p.location, p.description) LIKE ?");
+                args.add("%" + keyword + "%");
+            }
+            if (!type.isBlank()) {
+                sql.append(" AND LOWER(p.type) = LOWER(?)");
+                args.add(type);
+            }
+            if (!location.isBlank()) {
+                sql.append(" AND LOWER(p.location) = LOWER(?)");
+                args.add(location);
+            }
+            switch (sort) {
+                case "age" -> sql.append(" ORDER BY p.age ASC");
+                case "name" -> sql.append(" ORDER BY p.name ASC");
+                default -> sql.append(" ORDER BY p.id DESC");
+            }
+            Db.print(sql.toString(), args.toArray());
+        }
+
+        /** A shelter adds a pet; it stays PENDING until an admin approves it. */
+        static int add(int shelterId, String name, String type, String breed, int age, String location,
+                       String description) throws SQLException {
+            return Db.insert("INSERT INTO pets (shelter_id, name, type, breed, age, location, description) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?)", shelterId, name, type, breed, age, location, description);
+        }
+
+        static void listForShelter(int shelterId) throws SQLException {
+            Db.print(LIST_COLUMNS + " WHERE p.shelter_id = ? ORDER BY p.id", shelterId);
+        }
+
+        static void listByApproval(String status) throws SQLException {
+            Db.print(LIST_COLUMNS + " WHERE p.approval_status = ? ORDER BY p.id", status);
+        }
+
+        static boolean setApproval(int petId, String status) throws SQLException {
+            return Db.update("UPDATE pets SET approval_status = ? WHERE id = ?", status, petId) > 0;
+        }
+
+        /** Deletes a pet owned by this shelter (applications are removed by ON DELETE CASCADE). */
+        static boolean delete(int petId, int shelterId) throws SQLException {
+            return Db.update("DELETE FROM pets WHERE id = ? AND shelter_id = ?", petId, shelterId) > 0;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  ADOPTION APPLICATIONS
+    // ------------------------------------------------------------------
+    static class ApplicationDao {
+
+        static final String LIST_COLUMNS =
+                "SELECT a.id, p.name AS pet, ad.name AS adopter, ad.email, a.details, a.status, a.applied_date "
+                        + "FROM applications a JOIN pets p ON p.id = a.pet_id JOIN users ad ON ad.id = a.adopter_id";
+
+        /** Returns a message for the user: success or the reason it failed. */
+        static String apply(int adopterId, int petId, String details) throws SQLException {
+            String approval = Db.scalar("SELECT approval_status FROM pets WHERE id = ?", petId);
+            if (approval == null || !"APPROVED".equals(approval)) {
+                return "Pet not found.";
+            }
+            if (!"AVAILABLE".equals(Db.scalar("SELECT adoption_status FROM pets WHERE id = ?", petId))) {
+                return "This pet has already been adopted.";
+            }
+            int max = 5;
+            try {
+                max = Integer.parseInt(Db.scalar(
+                        "SELECT setting_value FROM system_settings WHERE setting_key = 'max_applications_per_user'"));
+            } catch (Exception ignored) {
+                // keep the default of 5
+            }
+            int count = Integer.parseInt(Db.scalar(
+                    "SELECT COUNT(*) FROM applications WHERE adopter_id = ?", adopterId));
+            if (count >= max) {
+                return "You can have at most " + max + " applications.";
+            }
+            try {
+                Db.insert("INSERT INTO applications (pet_id, adopter_id, details) VALUES (?, ?, ?)",
+                        petId, adopterId, details);
+                return "Application submitted! The shelter will review it.";
+            } catch (SQLException e) {
+                if (e.getErrorCode() == 1062) { // UNIQUE (pet_id, adopter_id)
+                    return "You have already applied for this pet.";
+                }
+                throw e;
+            }
+        }
+
+        static void listForAdopter(int adopterId) throws SQLException {
+            Db.print(LIST_COLUMNS + " WHERE a.adopter_id = ? ORDER BY a.id DESC", adopterId);
+        }
+
+        static void listForShelter(int shelterId) throws SQLException {
+            Db.print(LIST_COLUMNS + " WHERE p.shelter_id = ? ORDER BY a.id DESC", shelterId);
+        }
+
+        static void listAll() throws SQLException {
+            Db.print(LIST_COLUMNS + " ORDER BY a.id DESC");
+        }
+
+        /** Adopter withdraws their own PENDING application. */
+        static String withdraw(int appId, int adopterId) throws SQLException {
+            String status = Db.scalar("SELECT status FROM applications WHERE id = ? AND adopter_id = ?",
+                    appId, adopterId);
+            if (status == null) {
+                return "Application not found.";
+            }
+            if (!"PENDING".equals(status)) {
+                return "Only pending applications can be withdrawn.";
+            }
+            Db.update("DELETE FROM applications WHERE id = ?", appId);
+            return "Application withdrawn.";
+        }
+
+        /**
+         * Shelter (owner of the pet) or admin approves/rejects an application.
+         * Approving marks the pet ADOPTED and rejects the other pending applications,
+         * all inside ONE transaction so they succeed or fail together.
+         */
+        static String decide(User user, int appId, String newStatus) throws SQLException {
+            try (Connection con = Db.connect()) {
+                con.setAutoCommit(false);
+                try {
+                    int petId;
+                    int shelterId;
+                    String status;
+                    String petStatus;
+                    try (PreparedStatement ps = con.prepareStatement(
+                            "SELECT a.pet_id, a.status, p.shelter_id, p.adoption_status "
+                                    + "FROM applications a JOIN pets p ON p.id = a.pet_id WHERE a.id = ? FOR UPDATE")) {
+                        ps.setInt(1, appId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (!rs.next()) {
+                                con.rollback();
+                                return "Application not found.";
+                            }
+                            petId = rs.getInt("pet_id");
+                            shelterId = rs.getInt("shelter_id");
+                            status = rs.getString("status");
+                            petStatus = rs.getString("adoption_status");
+                        }
+                    }
+                    if (!"ADMIN".equals(user.role()) && shelterId != user.id()) {
+                        con.rollback();
+                        return "This application is not for one of your pets.";
+                    }
+                    if (!"PENDING".equals(status)) {
+                        con.rollback();
+                        return "This application was already " + status + ".";
+                    }
+                    if ("APPROVED".equals(newStatus)) {
+                        if ("ADOPTED".equals(petStatus)) {
+                            con.rollback();
+                            return "This pet is already adopted.";
+                        }
+                        run(con, "UPDATE pets SET adoption_status = 'ADOPTED' WHERE id = ?", petId);
+                        run(con, "UPDATE applications SET status = 'REJECTED' "
+                                + "WHERE pet_id = ? AND id <> ? AND status = 'PENDING'", petId, appId);
+                    }
+                    run(con, "UPDATE applications SET status = ? WHERE id = ?", newStatus, appId);
+                    con.commit();
+                    return "Application " + newStatus + ".";
+                } catch (SQLException e) {
+                    con.rollback();
+                    throw e;
+                }
+            }
+        }
+
+        private static void run(Connection con, String sql, Object... args) throws SQLException {
+            try (PreparedStatement ps = con.prepareStatement(sql)) {
+                Db.bind(ps, args);
+                ps.executeUpdate();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  MESSAGES
+    // ------------------------------------------------------------------
+    static class MessageDao {
+
+        static String send(int senderId, int receiverId, String content) throws SQLException {
+            if (senderId == receiverId) {
+                return "You cannot message yourself.";
+            }
+            if (Db.scalar("SELECT id FROM users WHERE id = ? AND status = 'ACTIVE'", receiverId) == null) {
+                return "Receiver not found.";
+            }
+            Db.insert("INSERT INTO messages (sender_id, receiver_id, content) VALUES (?, ?, ?)",
+                    senderId, receiverId, content);
+            return "Message sent.";
+        }
+
+        /** Full chat between the logged-in user and another user, oldest first. */
+        static void chat(int me, int other) throws SQLException {
+            Db.print("SELECT s.name AS sender, m.content, m.sent_at FROM messages m "
+                            + "JOIN users s ON s.id = m.sender_id "
+                            + "WHERE (m.sender_id = ? AND m.receiver_id = ?) OR (m.sender_id = ? AND m.receiver_id = ?) "
+                            + "ORDER BY m.sent_at, m.id",
+                    me, other, other, me);
+        }
+
+        /** The people this user has talked to. */
+        static void contacts(int me) throws SQLException {
+            Db.print("SELECT DISTINCT u.id, u.name, u.role FROM messages m "
+                            + "JOIN users u ON u.id = IF(m.sender_id = ?, m.receiver_id, m.sender_id) "
+                            + "WHERE m.sender_id = ? OR m.receiver_id = ?",
+                    me, me, me);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  ADMIN: users, analytics, settings
+    // ------------------------------------------------------------------
+    static class AdminDao {
+
+        static void listUsers() throws SQLException {
+            Db.print("SELECT id, name, email, role, phone, status FROM users ORDER BY id");
+        }
+
+        static boolean setUserStatus(int userId, String status) throws SQLException {
+            return Db.update("UPDATE users SET status = ? WHERE id = ?", status, userId) > 0;
+        }
+
+        /** The report queries from the database script. */
+        static void stats() throws SQLException {
+            System.out.println("\n== Totals ==");
+            Db.print("SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM pets) AS pets, "
+                    + "(SELECT COUNT(*) FROM pets WHERE approval_status = 'PENDING') AS pets_waiting, "
+                    + "(SELECT COUNT(*) FROM pets WHERE adoption_status = 'ADOPTED') AS adopted, "
+                    + "(SELECT COUNT(*) FROM applications) AS applications");
+            System.out.println("\n== Applications per pet ==");
+            Db.print("SELECT p.name, COUNT(a.id) AS total_applications FROM pets p "
+                    + "LEFT JOIN applications a ON a.pet_id = p.id GROUP BY p.id, p.name");
+            System.out.println("\n== Adoptions per shelter ==");
+            Db.print("SELECT u.name AS shelter, COUNT(p.id) AS adopted_pets FROM users u "
+                    + "JOIN pets p ON p.shelter_id = u.id WHERE p.adoption_status = 'ADOPTED' "
+                    + "GROUP BY u.id, u.name");
+            System.out.println("\n== Applications per month ==");
+            Db.print("SELECT DATE_FORMAT(applied_date, '%Y-%m') AS month, COUNT(*) AS total "
+                    + "FROM applications GROUP BY DATE_FORMAT(applied_date, '%Y-%m') ORDER BY month");
+        }
+
+        static void listSettings() throws SQLException {
+            Db.print("SELECT setting_key, setting_value FROM system_settings ORDER BY id");
+        }
+
+        static void setSetting(String key, String value) throws SQLException {
+            Db.update("INSERT INTO system_settings (setting_key, setting_value) VALUES (?, ?) "
+                    + "ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)", key, value);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  Console input helpers
+    // ------------------------------------------------------------------
+    static String ask(String prompt) {
+        System.out.print(prompt + ": ");
+        return in.hasNextLine() ? in.nextLine().trim() : "";
+    }
+
+    static int askInt(String prompt) {
+        try {
+            return Integer.parseInt(ask(prompt));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  Menus
+    // ------------------------------------------------------------------
+    public static void main(String[] args) {
+        System.out.println("=== PetConnect - Pet Adoption Platform ===");
+        try (Connection test = Db.connect()) {
+            System.out.println("Connected to MySQL.");
+        } catch (SQLException e) {
+            System.out.println("Cannot connect to the database: " + e.getMessage());
+            System.out.println("Check DB_URL / DB_USER / DB_PASSWORD and that the MySQL connector jar is on the classpath.");
+            return;
+        }
+
+        while (true) {
+            System.out.println("\n--- MAIN MENU ---");
+            System.out.println("1. Login");
+            System.out.println("2. Register as adopter");
+            System.out.println("3. Register as shelter");
+            System.out.println("4. Browse / search pets");
+            System.out.println("0. Exit");
+            try {
+                switch (ask("Choose")) {
+                    case "1" -> {
+                        User u = UserDao.login(ask("Email"), ask("Password"));
+                        if (u == null) {
+                            System.out.println("Invalid email or password.");
+                        } else {
+                            System.out.println("Welcome, " + u.name() + " (" + u.role() + ")");
+                            switch (u.role()) {
+                                case "ADMIN" -> adminMenu(u);
+                                case "SHELTER" -> shelterMenu(u);
+                                default -> adopterMenu(u);
+                            }
+                        }
+                    }
+                    case "2", "3" -> register();
+                    case "4" -> browse();
+                    case "0" -> {
+                        System.out.println("Goodbye!");
+                        return;
+                    }
+                    default -> System.out.println("Invalid choice.");
+                }
+            } catch (SQLException e) {
+                System.out.println("Database error: " + e.getMessage());
+            }
+        }
+    }
+
+    static void register() throws SQLException {
+        String role = "ADOPTER";
+        String name = ask("Full name");
+        String email = ask("Email");
+        String phone = ask("Phone (optional)");
+        String password = ask("Password (min 4 characters)");
+        String roleChoice = ask("Account type - A for adopter, S for shelter");
+        if (roleChoice.equalsIgnoreCase("S")) {
+            role = "SHELTER";
+        }
+        if (name.isBlank() || !email.contains("@") || password.length() < 4) {
+            System.out.println("Please enter a name, a valid email and a password of at least 4 characters.");
+            return;
+        }
+        User u = UserDao.register(name, email, phone, password, role);
+        System.out.println(u == null ? "Email already registered." : "Account created. You can log in now.");
+    }
+
+    static void browse() throws SQLException {
+        String keyword = ask("Keyword (blank = any)");
+        String type = ask("Type: Dog / Cat / Rabbit (blank = any)");
+        String location = ask("Location (blank = any)");
+        String sort = ask("Sort by: new / age / name");
+        PetDao.search(keyword, type, location, sort);
+    }
+
+    static void adopterMenu(User me) throws SQLException {
+        while (true) {
+            System.out.println("\n--- ADOPTER MENU ---");
+            System.out.println("1. Browse / search pets");
+            System.out.println("2. Apply to adopt a pet");
+            System.out.println("3. My applications");
+            System.out.println("4. Withdraw a pending application");
+            System.out.println("5. Send a message");
+            System.out.println("6. Read messages");
+            System.out.println("0. Logout");
+            try {
+                switch (ask("Choose")) {
+                    case "1" -> browse();
+                    case "2" -> {
+                        int petId = askInt("Pet id");
+                        System.out.println(ApplicationDao.apply(me.id(), petId, ask("Tell the shelter about your home")));
+                    }
+                    case "3" -> ApplicationDao.listForAdopter(me.id());
+                    case "4" -> System.out.println(ApplicationDao.withdraw(askInt("Application id"), me.id()));
+                    case "5" -> sendMessage(me);
+                    case "6" -> readMessages(me);
+                    case "0" -> {
+                        return;
+                    }
+                    default -> System.out.println("Invalid choice.");
+                }
+            } catch (SQLException e) {
+                System.out.println("Database error: " + e.getMessage());
+            }
+        }
+    }
+
+    static void shelterMenu(User me) throws SQLException {
+        while (true) {
+            System.out.println("\n--- SHELTER MENU ---");
+            System.out.println("1. Add a pet (needs admin approval)");
+            System.out.println("2. My pets");
+            System.out.println("3. Delete one of my pets");
+            System.out.println("4. Applications for my pets");
+            System.out.println("5. Approve an application");
+            System.out.println("6. Reject an application");
+            System.out.println("7. Send a message");
+            System.out.println("8. Read messages");
+            System.out.println("0. Logout");
+            try {
+                switch (ask("Choose")) {
+                    case "1" -> {
+                        String name = ask("Pet name");
+                        String type = ask("Type (Dog / Cat / Rabbit ...)");
+                        String breed = ask("Breed");
+                        int age = askInt("Age in years");
+                        String location = ask("Location");
+                        String description = ask("Description");
+                        if (name.isBlank() || type.isBlank() || age < 0) {
+                            System.out.println("Name, type and a valid age are required.");
+                        } else {
+                            int id = PetDao.add(me.id(), name, type, breed, age, location, description);
+                            System.out.println("Pet added with id " + id + ". Waiting for admin approval.");
+                        }
+                    }
+                    case "2" -> PetDao.listForShelter(me.id());
+                    case "3" -> System.out.println(
+                            PetDao.delete(askInt("Pet id"), me.id()) ? "Pet deleted." : "Pet not found among your pets.");
+                    case "4" -> ApplicationDao.listForShelter(me.id());
+                    case "5" -> System.out.println(ApplicationDao.decide(me, askInt("Application id"), "APPROVED"));
+                    case "6" -> System.out.println(ApplicationDao.decide(me, askInt("Application id"), "REJECTED"));
+                    case "7" -> sendMessage(me);
+                    case "8" -> readMessages(me);
+                    case "0" -> {
+                        return;
+                    }
+                    default -> System.out.println("Invalid choice.");
+                }
+            } catch (SQLException e) {
+                System.out.println("Database error: " + e.getMessage());
+            }
+        }
+    }
+
+    static void adminMenu(User me) throws SQLException {
+        while (true) {
+            System.out.println("\n--- ADMIN MENU ---");
+            System.out.println("1. Pets waiting for approval");
+            System.out.println("2. Approve a pet");
+            System.out.println("3. Reject a pet");
+            System.out.println("4. All users");
+            System.out.println("5. Activate / deactivate a user");
+            System.out.println("6. All applications");
+            System.out.println("7. Reports and analytics");
+            System.out.println("8. System settings");
+            System.out.println("0. Logout");
+            try {
+                switch (ask("Choose")) {
+                    case "1" -> PetDao.listByApproval("PENDING");
+                    case "2" -> System.out.println(
+                            PetDao.setApproval(askInt("Pet id"), "APPROVED") ? "Pet approved." : "Pet not found.");
+                    case "3" -> System.out.println(
+                            PetDao.setApproval(askInt("Pet id"), "REJECTED") ? "Pet rejected." : "Pet not found.");
+                    case "4" -> AdminDao.listUsers();
+                    case "5" -> {
+                        int id = askInt("User id");
+                        String status = ask("New status (ACTIVE / INACTIVE)").toUpperCase();
+                        if (id == me.id()) {
+                            System.out.println("You cannot change your own status.");
+                        } else if (!status.equals("ACTIVE") && !status.equals("INACTIVE")) {
+                            System.out.println("Status must be ACTIVE or INACTIVE.");
+                        } else {
+                            System.out.println(AdminDao.setUserStatus(id, status) ? "Updated." : "User not found.");
+                        }
+                    }
+                    case "6" -> ApplicationDao.listAll();
+                    case "7" -> AdminDao.stats();
+                    case "8" -> {
+                        AdminDao.listSettings();
+                        String key = ask("Setting key to change (blank = back)");
+                        if (!key.isBlank()) {
+                            AdminDao.setSetting(key, ask("New value"));
+                            System.out.println("Saved.");
+                        }
+                    }
+                    case "0" -> {
+                        return;
+                    }
+                    default -> System.out.println("Invalid choice.");
+                }
+            } catch (SQLException e) {
+                System.out.println("Database error: " + e.getMessage());
+            }
+        }
+    }
+
+    static void sendMessage(User me) throws SQLException {
+        int to = askInt("Send to user id");
+        System.out.println(MessageDao.send(me.id(), to, ask("Message")));
+    }
+
+    static void readMessages(User me) throws SQLException {
+        MessageDao.contacts(me.id());
+        int other = askInt("Show chat with user id (-1 = back)");
+        if (other > 0) {
+            MessageDao.chat(me.id(), other);
+        }
+    }
+}
